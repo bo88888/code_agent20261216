@@ -1,0 +1,99 @@
+services:
+  app:
+    image: code-agent-corex:arm64-v1
+    platform: linux/arm64
+
+    build:
+      context: .
+      dockerfile: Dockerfile.arm64
+
+    container_name: code_agent_app
+    working_dir: /workspace
+
+    # 当前Docker没有注册iluvatar运行时，使用手动设备映射。
+    runtime: runc
+    init: true
+    shm_size: "8gb"
+
+    devices:
+      - /dev/iluvatar0:/dev/iluvatar0
+      - /dev/iluvatar1:/dev/iluvatar1
+      - /dev/iluvatar2:/dev/iluvatar2
+      - /dev/iluvatar3:/dev/iluvatar3
+      - /dev/itrctl:/dev/itrctl
+      - /dev/itrlink:/dev/itrlink
+
+    ports:
+      # 宿主机9000已经被MinIO占用。
+      - "9002:9000"
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    environment:
+      TZ: "Asia/Shanghai"
+      PYTHONUNBUFFERED: "1"
+      PYTHONPATH: "/workspace:/app"
+      OMP_NUM_THREADS: "8"
+
+      # 四卡可见，当前检测和分类使用逻辑设备0。
+      IX_VISIBLE_DEVICES: "all"
+      ALGORITHM_DEVICE: "cuda:0"
+      YOLO_DEVICE: "0"
+
+      # 天数资源监控。
+      GPU_SMI_COMMAND: "/host-corex/bin/ixsmi"
+      MONITOR_GPU_UUID: "${MONITOR_GPU_UUID:-}"
+
+      # 需要另外准备真正的ARM64几何校正程序。
+      GEOMETRY_EXECUTABLE: "/app/myprogram-arm64"
+
+      # 当前先验证算法流程，不调用大模型。
+      LLM_ENABLED: "false"
+      LOG_ANALYSIS_ENABLED: "false"
+
+      # 对外返回的切片文件URL前缀。
+      # 配合宿主机在项目根目录启动的8889文件服务。
+      PUBLIC_FILE_BASE_URL: "${PUBLIC_FILE_BASE_URL:?请在.env.arm64中配置文件服务地址}"
+      INTERNAL_DATA_PREFIX: "/app/data/sample_packet"
+
+      KINGBASE_HOST: "${KINGBASE_HOST:-kingbase}"
+      KINGBASE_PORT: "${KINGBASE_PORT:-54321}"
+      KINGBASE_DATABASE: "${KINGBASE_DATABASE:-code_agent}"
+      KINGBASE_USER: "${KINGBASE_USER:-code_agent}"
+      KINGBASE_PASSWORD: "${KINGBASE_PASSWORD:?请配置金仓数据库密码}"
+
+
+      # 自适应编排参数。
+      OPTICAL_LOW_CONTRAST: "0.20"
+      OPTICAL_HIGH_NOISE: "0.12"
+      SAR_HIGH_SPECKLE: "0.55"
+      ADAPTIVE_DETECTION_CONFIDENCE: "0.40"
+      GEO_MIN_SHARPNESS_RATIO: "0.55"
+
+      CHANGE_MAX_OVERLAP_PIXELS: "0"
+
+      # 后续测试变化检测时，再填写经过评估的误差估计。
+      # 不能把示例值当成实际测得的配准精度。
+      # CHANGE_REGISTRATION_ERROR_M: "填写实际数值"
+
+    volumes:
+      - .:/workspace
+
+      # 算法代码与模型目录。
+      - ./services/algorithm_service:/app
+
+      # 输入影像、参考影像与检测输出。
+      - ./data:/app/data
+
+      # 运行日志。
+      - ./logs:/workspace/logs
+
+      # 经过当前容器验证的CoreX挂载方式。
+      - /usr/local/corex-5.0.0:/host-corex:ro
+
+    # 不配置command，使用Dockerfile中的启动脚本。
+    restart: unless-stopped
+
+volumes:
+  code_agent_mysql_arm64:

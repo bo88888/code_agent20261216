@@ -1,0 +1,9 @@
+{
+    "tiff_path": "http://host.docker.internal:8889/data/sample_packet/OPT_zuoying.tif",
+    "requirement_xml_path": "http://host.docker.internal:8889/data/requirement.xml",
+    "instruction": "",
+    "execution_policy": {},
+    "need_spatial_fusion": true,
+    "imageID": 1,
+    "userID": 1
+}

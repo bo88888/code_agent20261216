@@ -1,0 +1,29 @@
+FROM code-agent-corex:arm64-ready-v1
+
+USER root
+WORKDIR /workspace
+
+ENV PATH="/opt/code-agent-venv/bin:/host-corex/bin:${PATH}" \
+    LD_LIBRARY_PATH="/host-corex/lib64:/host-corex/lib:${LD_LIBRARY_PATH}" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH="/workspace:/app" \
+    OMP_NUM_THREADS=8 \
+    LLM_ENABLED=false \
+    LOG_ANALYSIS_ENABLED=false
+
+COPY . /workspace
+COPY services/algorithm_service/ /app/
+COPY deploy/start-services.sh /opt/code-agent/start-services.sh
+
+# 构建时检查正常的Python及代码语法。
+RUN /opt/code-agent-venv/bin/python -c \
+      "import ctypes; print(ctypes.__file__)" \
+    && /opt/code-agent-venv/bin/python -m py_compile \
+      /workspace/api_main.py \
+      /app/app.py \
+    && chmod +x /opt/code-agent/start-services.sh \
+    && /bin/bash -n /opt/code-agent/start-services.sh
+
+EXPOSE 9000 8888
+
+ENTRYPOINT ["/bin/bash", "/opt/code-agent/start-services.sh"]

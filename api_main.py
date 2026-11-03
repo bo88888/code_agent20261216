@@ -1,0 +1,1461 @@
+import json
+import uuid
+import time
+import os
+import re
+import asyncio
+import requests
+import logging
+
+from osgeo import gdal, osr
+from urllib.parse import urlparse, unquote, quote
+from fastapi import FastAPI, HTTPException, WebSocket
+from pydantic import BaseModel, Field
+from typing import List, Dict, Any
+from pathlib import Path
+from datetime import datetime, timezone
+from core.schema import ExecutionContext, TaskRequest
+from agents.orchestrator_agent import OrchestratorAgent
+from agents.postprocess_agent import PostprocessAgent
+from agents.replan_agent import ReplanDecisionAgent
+from agents.report_agent import ReportAgent
+from config import HTTP_TIMEOUT, TOOL_SERVICE_MAP
+from mcp.registry import ToolRegistry
+from agents.invoker_agent import InvokerAgent
+from scheduler.scheduler_center import IntelligentScheduler
+from agents.llm_understanding_agent import LLMUnderstandingAgent
+from clients.ollama_client import OllamaClient
+from typing import List, Dict, Any, Literal
+from config import HTTP_TIMEOUT, TOOL_SERVICE_MAP, LLM_ENABLED
+from core.enums import TaskStatus
+from core.ws_events import hub, PipelineEvents
+from contextlib import asynccontextmanager
+from services.algorithm_service.resource_monitor import collect_resources
+from core.chat_api import ChatService
+from core.change_pipeline import execute_change
+from core.target_filter import filter_targets
+
+
+
+os.environ.pop("PROJ_LIB", None)
+os.environ.pop("PROJ_DATA", None)
+
+RESOURCE_URL = os.getenv(
+    "ALGORITHM_RESOURCE_URL",
+    "http://algorithm_service:8000/internal/resources",
+)
+
+# 实际采集 CPU、GPU、显存、内存
+async def resource_poll_loop():
+    """定时采集资源，并通过已有 WebSocket 连接推送。"""
+
+    while True:
+        started = asyncio.get_running_loop().time()
+
+        try:
+            # 调用 services/algorithm_service/resource_monitor.py
+            # 中已经定义的 collect_resources()。
+            message = await asyncio.to_thread(
+                collect_resources
+            )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+            message = {
+                "type": "resource",
+                "source": "algorithm_service",
+                "scope": "system_visible",
+                "timestamp": datetime.now(
+                    timezone.utc
+                ).isoformat(),
+                "available": False,
+                "cpu": None,
+                "gpu": None,
+                "gpuMemory": None,
+                "memory": None,
+                "selectedGpuUuid": None,
+                "gpus": [],
+                "errors": [
+                    f"资源采集失败：{exc}"
+                ],
+            }
+
+        hub.publish_resource(message)
+
+        elapsed = (
+            asyncio.get_running_loop().time() - started
+        )
+
+        # 正常约每秒采集一次；采集较慢时不堆积任务。
+        await asyncio.sleep(
+            max(0.1, 1.0 - elapsed)
+        )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    chat_service.recover()
+
+    monitor_task = asyncio.create_task(
+        resource_poll_loop()
+    )
+
+    try:
+        yield
+    finally:
+        await chat_service.shutdown()
+
+        monitor_task.cancel()
+        await asyncio.gather(
+            monitor_task,
+            return_exceptions=True,
+        )
+        
+app = FastAPI(title="智能体多载荷调度中心 API" , lifespan=lifespan,)
+
+logger = logging.getLogger(__name__)
+
+# 仅适用于单进程部署。
+active_task_ids = set()
+
+TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+
+
+
+TASK_RUNTIME_LOG = Path(
+    "/workspace/logs/code_agent_runtime.log"
+)
+
+
+class TaskLogAnalysis(BaseModel):
+    status: Literal["success", "partial", "failed"]
+    summary: str
+    stages: List[str] = Field(default_factory=list)
+    issues: List[str] = Field(default_factory=list)
+    suggestions: List[str] = Field(default_factory=list)
+
+
+def read_task_log_from_offset(
+    start_offset: int,
+    max_bytes: int = 16000,
+) -> str:
+    """只读取本次任务开始之后的日志，最多取最后 16 KB。"""
+    try:
+        with TASK_RUNTIME_LOG.open("rb") as file:
+            file.seek(0, os.SEEK_END)
+            end_offset = file.tell()
+
+            if end_offset < start_offset:
+                start_offset = 0
+
+            file.seek(
+                max(start_offset, end_offset - max_bytes)
+            )
+            return file.read().decode(
+                "utf-8",
+                errors="replace",
+            )
+    except OSError:
+        return ""
+
+
+async def wait_for_task_log(
+    start_offset: int,
+    task_id: str,
+) -> str:
+    """
+    等待 tee 将本次任务结束标记写入日志文件。
+    """
+    end_marker = f"[TASK_END] task_id={task_id}"
+    latest_log = ""
+
+    for _ in range(30):
+        latest_log = await asyncio.to_thread(
+            read_task_log_from_offset,
+            start_offset,
+        )
+
+        if end_marker in latest_log:
+            break
+
+        await asyncio.sleep(0.1)
+
+    return latest_log
+
+
+
+PROXY_BASE_URL = os.getenv(
+    "PUBLIC_FILE_BASE_URL",
+    "http://192.168.30.36:8890/data/sample_packet",
+).rstrip("/")
+
+DATA_ROOT = Path(
+    os.getenv(
+        "INTERNAL_DATA_PREFIX",
+        "/app/data/sample_packet",
+    )
+).resolve()
+
+SLICE_PATH_FIELDS = (
+    "currentSlicePath",
+    "priorSlicePath",
+    "slicePath",
+    "opticalSlicePath",
+    "sarSlicePath",
+)
+
+def download_http_file(
+    url: str,
+    task_id: str,
+    file_type: str,
+) -> str:
+    """下载HTTP文件到容器。"""
+    filename = Path(
+        unquote(urlparse(url).path)
+    ).name
+
+    safe_task_id = re.sub(
+        r"[^0-9A-Za-z_.-]+",
+        "_",
+        task_id,
+    )
+
+    download_dir = (
+        DATA_ROOT
+        / "http_inputs"
+        / safe_task_id
+    )
+
+    download_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    local_path = download_dir / (
+        f"{file_type}_{filename}"
+    )
+
+    print(f"[HTTP下载] {url}")
+
+    with requests.get(
+        url,
+        stream=True,
+        timeout=(10, 600),
+    ) as response:
+        response.raise_for_status()
+
+        with local_path.open("wb") as file:
+            for chunk in response.iter_content(
+                chunk_size=1024 * 1024
+            ):
+                file.write(chunk)
+
+    print(f"[HTTP下载完成] {local_path}")
+
+    return str(local_path)
+
+def local_path_to_proxy(path: str) -> str:
+    """容器路径转HTTP地址。"""
+    relative_path = (
+        Path(path)
+        .resolve()
+        .relative_to(DATA_ROOT)
+        .as_posix()
+    )
+    return (
+        f"{PROXY_BASE_URL}/"
+        f"{quote(relative_path, safe='/')}"
+    )
+
+def convert_slice_paths(targets: list) -> list:
+    """
+    将最终结果中的容器切片路径转换为HTTP地址。
+    同时处理JPG、PNG和GeoTIFF路径。
+    """
+    path_fields = (
+        "currentSlicePath",
+        "currentSliceTiffPath",
+        "priorSlicePath",
+        "priorSliceTiffPath",
+        "slicePath",
+        "sliceTiffPath",
+        "opticalSlicePath",
+        "sarSlicePath",
+    )
+
+    for target in targets:
+        for field in path_fields:
+            path = target.get(field)
+
+            if path:
+                target[field] = local_path_to_proxy(
+                    path
+                )
+
+    return targets
+
+# 增加四角坐标计算函数
+def get_base_map_corners(tiff_path: str) -> list:
+    """获取GeoTIFF四角的WGS84经纬度。"""
+    dataset = gdal.Open(tiff_path)
+    if dataset is None:
+        raise ValueError(f"无法读取底图文件：{tiff_path}")
+
+    geo_transform = dataset.GetGeoTransform()
+    width = dataset.RasterXSize
+    height = dataset.RasterYSize
+
+    pixel_corners = {
+        "leftTop": (0, 0),
+        "rightTop": (width, 0),
+        "rightBot": (width, height),
+        "leftBot": (0, height),
+    }
+
+    # 将像素坐标转换为影像原始坐标
+    geo_corners = {
+        name: gdal.ApplyGeoTransform(
+            geo_transform,
+            pixel_x,
+            pixel_y,
+        )
+        for name, (pixel_x, pixel_y) in pixel_corners.items()
+    }
+ 
+    projection = dataset.GetProjection()
+
+    if not projection:
+        dataset = None
+        raise ValueError("输入TIFF缺少坐标参考系")
+
+    if projection:
+        source_srs = osr.SpatialReference()
+        source_srs.ImportFromWkt(projection)
+        source_srs.SetAxisMappingStrategy(
+            osr.OAMS_TRADITIONAL_GIS_ORDER
+        )
+
+        # 已经是经纬度坐标系时，GeoTransform结果就是经纬度，
+        # 不再创建WGS84转换器。
+        if not source_srs.IsGeographic():
+            target_srs = source_srs.CloneGeogCS()
+            target_srs.SetAxisMappingStrategy(
+                osr.OAMS_TRADITIONAL_GIS_ORDER
+            )
+
+            converter = osr.CreateCoordinateTransformation(
+                source_srs,
+                target_srs,
+            )
+
+            if converter is None:
+                raise RuntimeError(
+                    "无法创建投影坐标到经纬度坐标的转换器"
+                )
+
+            converted_corners = {}
+
+            for name, (x, y) in geo_corners.items():
+                point = converter.TransformPoint([
+                    float(x),
+                    float(y),
+                    0.0,
+                ])
+
+                converted_corners[name] = (
+                    point[0],
+                    point[1],
+                )
+
+            geo_corners = converted_corners
+
+    dataset = None
+    result = {}
+
+    for name, (lon, lat) in geo_corners.items():
+        if not (-180 <= float(lon) <= 180 and -90 <= float(lat) <= 90):
+            raise ValueError("输入TIFF角点经纬度超出有效范围")
+        result[f"{name}Lon"] = round(float(lon), 8)
+        result[f"{name}Lat"] = round(float(lat), 8)
+
+    return [result]
+
+
+TARGET_NAME_ZH_MAP = {
+    # 舰船
+    "aircraft_carrier": "航空母舰",
+    "destroyer": "驱逐舰",
+    "cruiser": "巡洋舰",
+    "amphibious": "登陆舰",
+    "depot_ship": "补给舰",
+    "HJship": "海警船",
+    "BHship": "濒海战斗舰",
+    "minchuan": "民船",
+    "other_junchuan": "其他",
+    "huweijian": "护卫舰",
+
+    # 飞机
+    "hongzhaji": "轰炸机",
+    "yunshuji": "运输机",
+    "Helicopter": "直升机",
+    "UAV": "无人机",
+    "airline": "民航客机",
+    "fighter": "战斗机",
+    "jiayouji": "加油机",
+    "other": "其他",
+    "yujingji": "预警机",
+}
+
+def localize_target_names(targets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    localized_targets = []
+    for target in targets:
+        item = dict(target)
+        target_name = item.get("targetName")
+        if target_name is not None:
+            item["targetName"] = TARGET_NAME_ZH_MAP.get(
+                target_name,
+                target_name,
+            )
+        localized_targets.append(item)
+    return localized_targets
+
+def build_registry() -> ToolRegistry:
+    registry = ToolRegistry()
+    for tool_name, service_url in TOOL_SERVICE_MAP.items():
+        registry.register(tool_name, service_url)
+    return registry
+
+def build_orchestration_payload(context: ExecutionContext) -> Dict[str, Any]:
+    return {
+        "imageAssessment": context.metadata.get("image_assessment", {}),
+        "stageDecisions": context.metadata.get("stage_decisions", {}),
+        "plan": context.plan_rationale,
+        "trace": context.execution_trace,
+        "replan_events": context.replan_events,
+        "skipped": context.skipped_tools,
+    }
+
+
+def build_frontend_report(context: ExecutionContext) -> Dict[str, Any]:
+    report = dict(context.final_report or {})
+    # 调试时想看智能体调度过程，就注释掉下面这一行。
+    # report.pop("orchestration", None)
+    # report.pop("execution_status", None)
+    return report
+
+# 定义前端传过来的数据结构
+class PipelineRequest(BaseModel):
+    task_id: str = ""
+    instruction: str = ""
+    tiff_path: str
+    requirement_xml_path: str
+    execution_policy: Dict[str, str] = Field(default_factory=dict)
+    need_spatial_fusion: bool = True
+    imageID: int = 1
+    userID: int = 1
+
+@app.websocket("/ws/task/{task_id}")
+async def task_websocket(
+    websocket: WebSocket,
+    task_id: str,
+):
+    if not TASK_ID_PATTERN.fullmatch(task_id):
+        await websocket.close(code=1008)
+        return
+
+    await hub.serve(task_id, websocket)
+
+
+# 接口一：原来的全域底图识别接口 
+
+@app.post("/api/v1/task/submit")
+async def submit_task(req: PipelineRequest):
+    return await execute_pipeline(req)
+
+
+async def execute_pipeline(
+    req: PipelineRequest,
+    event_sink=None,
+    # local_requirement_xml=None,
+    # parse_instruction=True,
+    parsed_requirement=None,
+):
+    start_time = time.time()
+    task_id = req.task_id.strip() if req.task_id else f"TASK_{uuid.uuid4().hex[:6]}"
+    # 新增websocket调用
+    if task_id in active_task_ids:
+        raise HTTPException(
+            status_code=409,
+            detail=f"任务正在执行：{task_id}",
+        )
+    active_task_ids.add(task_id)
+
+    events = PipelineEvents(
+        task_id=task_id,
+        image_id=getattr(req, "imageID", 1),
+        user_id=req.userID,
+        event_sink=event_sink,
+
+    )
+    try:
+        events.initialize()
+        events.begin("input", 1)
+        events.log("INFO", "图像输入", f"开始处理任务：{task_id}")
+
+        log_start_offset = (
+            TASK_RUNTIME_LOG.stat().st_size
+            if TASK_RUNTIME_LOG.exists()
+            else 0
+        )
+
+        print(
+            f"[TASK_START] task_id={task_id}",
+            flush=True,
+        )
+        events.log(
+            "INFO",
+            "图像输入",
+            "开始下载影像和需求 XML",
+        )
+
+        # 1. 下载HTTP输入文件，获得容器内部路径
+                # 1. 对话入口只下载影像；旧接口下载影像和XML。
+        try:
+            if parsed_requirement is not None:
+                local_tiff_path = await asyncio.to_thread(
+                    download_http_file,
+                    req.tiff_path,
+                    task_id,
+                    "tiff",
+                )
+                local_xml_path = ""
+
+            else:
+                local_tiff_path, local_xml_path = await asyncio.gather(
+                    asyncio.to_thread(
+                        download_http_file,
+                        req.tiff_path,
+                        task_id,
+                        "tiff",
+                    ),
+                    asyncio.to_thread(
+                        download_http_file,
+                        req.requirement_xml_path,
+                        task_id,
+                        "requirement",
+                    ),
+                )
+
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"HTTP输入文件下载失败：{exc}",
+            ) from exc
+        
+        events.log(
+            "SUCCESS",
+            "图像输入",
+            "影像和需求 XML 下载完成",
+        )
+
+        events.complete("input", 1, reason="影像及需求文件已下载")
+
+        # 新增：计算底图四角坐标
+        try:
+            base_map_corners = await asyncio.to_thread(
+                get_base_map_corners,
+                local_tiff_path,
+            )
+        except Exception as exc:
+            # 坐标异常应交给智能体决定是否执行几何校正，不在入口直接终止。
+            base_map_corners = []
+            print(f"[影像评估] 原始影像四角坐标暂不可用：{exc}")
+        
+            events.log(
+                "WARNING",
+                "影像评估",
+                f"原始影像四角坐标暂不可用：{exc}，继续由智能体评估",
+            )
+
+        # 2. 使用下载后的容器路径创建任务
+        request = TaskRequest(
+            task_id=task_id,
+            instruction=req.instruction,
+
+            tiff_path=local_tiff_path,
+            requirement_xml_path=local_xml_path,
+            payload_types=[],
+            target_classes=[],
+            # target_region={},
+            output_requirements={
+                "format": "json",
+                "need_confidence": True,
+                "need_suggestion": True,
+                "need_spatial_fusion": req.need_spatial_fusion,
+            },
+        )
+        context = ExecutionContext(request=request)
+
+        registry = build_registry()
+
+        events.log(
+            "INFO",
+            "任务编排",
+            "开始需求理解与任务规划",
+        )
+        # 3. 规则型 Orchestrator 持有完整上下文，完成理解、动态拆解和可解释规划。
+
+        # 3. 需求理解、动态拆解和任务规划。
+        events.begin("input", 0)
+
+        overrides = {
+            "detection_mode": "base_map",
+            "execution_policy": req.execution_policy,
+        }
+
+        orchestrator = OrchestratorAgent(registry)
+
+        if parsed_requirement is None:
+            # 旧接口：继续读取XML，并结合用户指令解析需求。
+            context = await orchestrator.prepare_with_llm(
+                context,
+                overrides=overrides,
+            )
+        else:
+            # 新对话接口：直接使用已经校验的需求字典。
+            context = await asyncio.to_thread(
+                orchestrator.prepare_from_requirement,
+                context,
+                parsed_requirement,
+                overrides=overrides,
+            )
+
+        # 需求存在歧义时，返回问题，不继续执行算法。
+        if context.metadata.get("need_clarification"):
+            events.log(
+                "WARNING",
+                "任务编排",
+                "需求需要进一步澄清，本轮不执行算法",
+            )
+
+            events.complete(
+                "input",
+                0,
+                reason="需求已解析，等待用户澄清",
+            )
+            events.finish("input")
+            events.close_unfinished(failed=False)
+
+            return {
+                "code": 202,
+                "msg": "need_clarification",
+                "task_id": task_id,
+                "questions": context.metadata.get(
+                    "clarification_questions",
+                    [],
+                ),
+            }
+        events.describe_input(context)
+        events.complete("input", 0, reason="载荷、目标类别及执行计划已解析")
+        events.finish("input")
+
+        events.log(
+            "SUCCESS",
+            "任务编排",
+            f"任务规划完成，共生成 {len(context.subtasks)} 个子任务",
+        )
+        events.bind(context)
+        if event_sink is not None:
+            event_sink({
+                "type": "plan.ready",
+                "execution_strategy": "rebuild",
+                "affected_stages": (
+                    parsed_requirement.get("affected_stages", [])
+                    if parsed_requirement
+                    else []
+                ),
+                "subtasks": [
+                    {
+                        "id": task.subtask_id,
+                        "tool": task.tool_name,
+                        "dependencies": task.dependencies,
+                        "parameters": task.parameters,
+                    }
+                    for task in context.subtasks
+                ],
+            })
+
+        # 4. 智能调度执行：并发、重试、失败路由和结构化轨迹。
+        invoker = InvokerAgent(registry, timeout=HTTP_TIMEOUT)
+        scheduler = IntelligentScheduler(invoker, ReplanDecisionAgent() , event_callback=events.on_trace,)
+        context = await scheduler.run_async(context)
+        events.refresh(context)
+        if context.metadata.get("scheduler_error"):
+            events.log(
+                "ERROR",
+                "调度器",
+                f"调度未正常完成：{context.metadata['scheduler_error']}",
+            )
+            events.close_unfinished(failed=True)
+
+        # 5. 后处理与报告
+        events.log("INFO", "后处理", "开始后处理")
+        context = await asyncio.to_thread(
+            PostprocessAgent().run,
+            context,
+            # progress=events.postprocess_callback(),
+        )
+        events.log("SUCCESS", "后处理", "后处理完成")
+        events.begin("out", 0)
+        events.log("INFO", "结果输出", "开始生成报告")
+        context = await asyncio.to_thread(
+            ReportAgent().run,
+            context,
+        )
+        # context = PostprocessAgent().run(context)
+        # context = ReportAgent().run(context)
+
+        end_time = time.time()
+        time_cost = round(end_time - start_time, 2)
+        finish_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        raw_report = build_frontend_report(context)
+        clean_report = {
+            "code": raw_report["code"],
+            "msg": raw_report["msg"],          
+            "task_id": task_id,
+            "detection_time": finish_time,     
+            "time_cost_seconds": time_cost,    
+            "data": localize_target_names(raw_report["data"]),
+            "baseMapCorners": base_map_corners, 
+            "orchestration": build_orchestration_payload(context),
+            # "execution_status":raw_report["execution_status"]
+        }
+
+        # 6. 把结果中的容器切片路径转换成HTTP地址
+
+        if parsed_requirement is not None:
+            clean_report["detectionParameters"] = {
+                result.tool_name: result.output["detection_parameters"]
+                for result in context.tool_results.values()
+                if (
+                    result.success
+                    and "detection_parameters" in result.output
+                )
+            }
+
+        if parsed_requirement is not None and any((parsed_requirement.get("target_filters") or {}).values()):
+            original_count = len(clean_report["data"])
+            clean_report["data"] = filter_targets(clean_report["data"], parsed_requirement)
+            selected_count = len(clean_report["data"])
+
+            events.log(
+                "INFO",
+                "类别筛选",
+                f"检测结果{original_count}个，按用户指定细分类保留{selected_count}个",
+            )
+
+            if clean_report["code"] == 200:
+                clean_report["msg"] = f"任务执行成功。按指定细分类筛选后共发现{selected_count}个目标。"
+
+
+        clean_report["data"] = convert_slice_paths(
+            clean_report["data"]
+        )
+
+        events.complete("out", 0)
+        events.begin("out", 1)
+
+        # 7. 保存最终报告
+        output_dir = Path("outputs")
+        output_dir.mkdir(exist_ok=True)  
+        report_path = output_dir / f"report_{task_id}.json"
+
+        with open(report_path, "w", encoding="utf-8") as f:
+            json.dump(clean_report, f, ensure_ascii=False, indent=2)
+
+        print(f"✅ 报告已成功保存至容器内部路径: {report_path}")
+        events.log(
+            "SUCCESS",
+            "结果输出",
+            "检测报告已保存",
+        )
+
+        # 补充日志分析
+        print(
+            f"[TASK_END] task_id={task_id}",
+            flush=True,
+        )
+
+        log_analysis_enabled = (
+            LLM_ENABLED
+            and os.getenv(
+                "LOG_ANALYSIS_ENABLED",
+                "true",
+            ).lower() == "true"
+        )
+
+        if log_analysis_enabled:
+            events.log(
+                "INFO",
+                "日志分析",
+                "开始分析本次任务执行日志",
+            )
+            try:
+                latest_log = await wait_for_task_log(
+                    log_start_offset,
+                    task_id,
+                )
+
+                analysis_input = {
+                    "task_id": task_id,
+                    "user_instruction": req.instruction,
+                    "xml_requirement": context.metadata.get(
+                        "xml_requirement",
+                        {},
+                    ),
+                    "llm_requirement": context.metadata.get(
+                        "llm_requirement",
+                        {},
+                    ),
+                    "final_requirement": (
+                        context.parsed_requirement
+                    ),
+                    "stage_decisions": context.metadata.get(
+                        "stage_decisions",
+                        {},
+                    ),
+                    "execution_trace": (
+                        context.execution_trace[-100:]
+                    ),
+                    "replan_events": (
+                        context.replan_events[-30:]
+                    ),
+                    "skipped_tools": context.skipped_tools,
+                    "quality_report": context.quality_report,
+                    "report_summary": {
+                        "code": clean_report["code"],
+                        "message": clean_report["msg"],
+                        "target_count": len(
+                            clean_report["data"]
+                        ),
+                    },
+                    "latest_runtime_log": latest_log,
+                }
+
+                model = OllamaClient(
+                    timeout=int(
+                        os.getenv(
+                            "LOG_ANALYSIS_TIMEOUT",
+                            "180",
+                        )
+                    )
+                )
+
+                result = await model.chat_json(
+                    
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "你是任务执行日志分析员。"
+                                "依据提供的本次任务请求、需求理解结果、"
+                                "执行轨迹、最新运行日志和报告摘要，"
+                                "按时间顺序分析任务过程。"
+                                "指出需求与实际执行是否一致、"
+                                "各阶段结果、失败或重试原因。"
+                                "只根据输入中存在的证据判断，"
+                                "不得虚构目标数量、模型结果或报错。"
+                                "使用简明中文。"
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": json.dumps(
+                                analysis_input,
+                                ensure_ascii=False,
+                                default=str,
+                            ),
+                        },
+                    ],
+                    schema_model=TaskLogAnalysis,
+                )
+
+                analysis = (
+                    result.model_dump()
+                    if hasattr(result, "model_dump")
+                    else result.dict()
+                )
+
+                clean_report["logAnalysis"] = {
+                    "model": model.model,
+                    **analysis,
+                }
+                events.log(
+                    "INFO",
+                    "日志分析",
+                    f"分析结果：{analysis.get('summary', '')}",
+                )
+
+                print(
+                    f"[Log Analysis] task_id={task_id} "
+                    f"status={analysis['status']} "
+                    f"summary={analysis['summary']}",
+                    flush=True,
+                )
+
+            except Exception as exc:
+                # 日志分析失败不改变已经完成的检测结果。
+                clean_report["logAnalysis"] = {
+                    "status": "unavailable",
+                    "summary": "本地模型未完成日志分析",
+                    "error": str(exc)[:300],
+                }
+                events.log(
+                    "WARNING",
+                    "日志分析",
+                    f"日志分析未完成：{exc}，保留已有检测结果",
+                )
+                print(
+                    f"[Log Analysis] task_id={task_id} "
+                    f"failed={exc}",
+                    flush=True,
+                )
+
+            # 模型分析后更新耗时，并将分析结果写回同一报告。
+            clean_report["time_cost_seconds"] = round(
+                time.time() - start_time,
+                2,
+            )
+
+            with report_path.open(
+                "w",
+                encoding="utf-8",
+            ) as file:
+                json.dump(
+                    clean_report,
+                    file,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+
+        events.complete("out", 1)
+        events.finish("out")
+        events.log(
+            "INFO",
+            "任务流程",
+            f"本轮处理结束，报告已保存，返回代码：{clean_report['code']}",
+        )
+        events.close_unfinished(failed=False)
+
+        return clean_report
+    
+    except asyncio.CancelledError:
+        events.log(
+            "WARNING",
+            "任务流程",
+            "调度协程被取消，底层算法是否停止需单独确认",
+        )
+        events.close_unfinished(failed=False)
+        raise
+
+    except Exception as exc:
+        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+
+        events.log(
+            "ERROR",
+            "任务流程",
+            f"任务执行失败：{detail}",
+        )
+        events.close_unfinished(failed=True)
+        raise
+
+    finally:
+        try:
+            events.ended()
+        finally:
+            active_task_ids.discard(task_id)
+
+
+class SlicePathItem(BaseModel):
+    id: str
+    path: str
+
+class SliceRequest(BaseModel):
+    payloadType: str
+    targetClass: str
+    pointPath: List[SlicePathItem]
+    tiff_path: str = ""
+    baseMapPath: str = ""
+    requirement_xml_path: str
+    task_id: str = ""
+    imageID: int = 1
+    userID: int = 1
+    # requirement_xml_path: str = "/workspace/data/requirement.xml"
+
+# 接口二：切片 + 大区域底图联合识别接口
+@app.post("/api/v1/task/slice_infer")
+async def slice_infer(req: SliceRequest):
+    start_time = time.time()
+
+    payload_type = req.payloadType.strip().upper()
+    target_class = req.targetClass.strip().lower()
+    task_id = (req.task_id.strip() or f"SLICE_FUSION_{uuid.uuid4().hex[:6]}")
+    if not TASK_ID_PATTERN.fullmatch(task_id):
+        raise HTTPException(
+            status_code=422,
+            detail="task_id 只能包含字母、数字、下划线和横线，长度 1～100",
+        )
+
+    if task_id in active_task_ids:
+        raise HTTPException(
+            status_code=409,
+            detail=f"任务正在执行：{task_id}",
+        )
+
+    events = PipelineEvents(
+        task_id=task_id,
+        image_id=req.imageID,
+        user_id=req.userID,
+    )
+
+    active_task_ids.add(task_id)
+
+    try:
+        events.initialize()
+        events.begin("input", 1)
+        events.log(
+            "INFO",
+            "切片输入",
+            f"开始处理切片任务：{task_id}，切片数量：{len(req.pointPath)}",
+        )
+        events.log(
+            "INFO",
+            "切片输入",
+            "开始下载需求 XML、底图和切片文件",
+        )
+
+        # 1. 下载XML、底图和所有切片
+        try:
+            local_xml_path = await asyncio.to_thread(
+                download_http_file,
+                req.requirement_xml_path,
+                task_id,
+                "requirement",
+            )
+            # 优先使用tiff_path，兼容旧字段baseMapPath
+            base_map_url = (
+                req.tiff_path.strip()
+                or req.baseMapPath.strip()
+            )
+
+            if not base_map_url:
+                raise HTTPException(
+                    status_code=400,
+                    detail="缺少底图路径tiff_path",
+                )
+
+            # 下载底图到容器
+            local_base_map_path = await asyncio.to_thread(
+                download_http_file,
+                base_map_url,
+                task_id,
+                "base_map",
+            )
+
+            local_slice_paths = await asyncio.gather(
+                *[
+                    asyncio.to_thread(
+                        download_http_file,
+                        item.path,
+                        task_id,
+                        f"slice_{index}",
+                    )
+                    for index, item in enumerate(
+                        req.pointPath,
+                        start=1,
+                    )
+                ]
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"HTTP输入文件下载失败：{exc}",
+            ) from exc
+        events.log(
+            "SUCCESS",
+            "切片输入",
+            f"文件下载完成，共下载 {len(local_slice_paths)} 张切片",
+        )
+        events.complete("input", 1, reason=f"底图与 {len(local_slice_paths)} 张切片已加载")
+        # 2. 提取底图四角坐标
+        try:
+            base_map_corners = await asyncio.to_thread(
+                get_base_map_corners,
+                str(local_base_map_path),
+            )
+
+            print(
+                f"[底图角点提取完成] "
+                f"path={local_base_map_path}, "
+                f"corners={base_map_corners}"
+            )
+            events.log(
+                "SUCCESS",
+                "切片输入",
+                "底图四角坐标提取完成",
+            )
+
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"底图四角坐标提取失败：{exc}",
+            ) from exc
+        
+        
+        # 3. 重新组织成本地切片路径
+        slice_paths = [
+            {
+                "id": item.id,
+                "path": local_path,
+            }
+            for item, local_path in zip(
+                req.pointPath,
+                local_slice_paths,
+            )
+        ]
+
+        registry = build_registry()
+
+        invoker = InvokerAgent(
+            registry,
+            timeout=HTTP_TIMEOUT,
+        )
+
+        scheduler = IntelligentScheduler(
+            invoker,
+            ReplanDecisionAgent(),
+            event_callback=events.on_trace,
+        )
+
+        all_current_targets = []
+
+        # # =========================
+        # # 3. 大区域底图识别流程
+        # # =========================
+        # if req.baseMapPath:
+        #     base_request = TaskRequest(
+        #         task_id=f"{task_id}_BASE",
+        #         tiff_path=str(local_base_map_path),
+        #         requirement_xml_path=str(local_xml_path),
+        #         payload_types=[payload_type],
+        #         target_classes=[target_class],
+        #         output_requirements={
+        #             "format": "json",
+        #             "need_confidence": True,
+        #             "need_suggestion": True
+        #         },
+        #     )
+
+        #     base_context = ExecutionContext(request=base_request)
+
+        #     base_context = OrchestratorAgent(registry).prepare(
+        #         base_context,
+        #         overrides={
+        #             "detection_mode": "base_map",
+        #             "payload_types": [payload_type],
+        #             "target_classes": [target_class],
+        #             "constraints": {"need_geo_correction": True}
+        #         }
+        #     )
+
+        #     base_context = await scheduler.run_async(base_context)
+        #     base_context = PostprocessAgent().run(base_context)
+
+        #     base_targets = base_context.metadata.get("fused_targets", [])
+        #     all_current_targets.extend(base_targets)
+
+        # 4. 切片识别流程
+        slice_request = TaskRequest(
+            task_id=f"{task_id}_SLICE",
+            tiff_path="",
+            requirement_xml_path=str(local_xml_path),
+            payload_types=[payload_type],
+            target_classes=[target_class],
+            output_requirements={
+                "format": "json",
+                "need_confidence": True,
+                "need_suggestion": True
+            },
+        )
+
+        slice_context = ExecutionContext(request=slice_request)
+        events.log(
+            "INFO",
+            "切片编排",
+            "开始生成切片识别执行计划",
+        )
+        events.begin("input", 0)
+        slice_context = OrchestratorAgent(registry).prepare(
+            slice_context,
+            overrides={
+                "detection_mode": "slice",
+                "slice_inputs": {
+                    "pointPath": slice_paths,
+                    "payloadType": payload_type,
+                    "targetClass": target_class
+                },
+                "constraints": {"need_geo_correction": False},
+            }
+        )
+        events.log(
+            "SUCCESS",
+            "切片编排",
+            f"执行计划已生成，共 {len(slice_context.subtasks)} 个子任务",
+        )
+
+        events.describe_input(slice_context)
+        events.complete("input", 0, reason="切片载荷、目标类别及执行计划已解析")
+        events.finish("input")
+
+        # 根据实际子任务汇总 pre / inf 的状态。
+        events.bind(slice_context)
+
+        slice_context = await scheduler.run_async(slice_context)
+        events.refresh(slice_context)
+        if slice_context.metadata.get("scheduler_error"):
+            events.log(
+                "ERROR",
+                "切片调度",
+                f"调度异常：{slice_context.metadata['scheduler_error']}",
+            )
+            events.close_unfinished(failed=True)
+
+        events.log(
+            "INFO",
+            "切片后处理",
+            "开始汇总切片识别结果",
+        )
+        slice_context = await asyncio.to_thread(
+            PostprocessAgent().run,
+            slice_context,
+            # progress=events.postprocess_callback(),
+        )
+        events.log(
+            "SUCCESS",
+            "切片后处理",
+            "切片结果后处理完成",
+        )
+        slice_targets = slice_context.metadata.get("fused_targets", [])
+        all_current_targets.extend(slice_targets)
+
+        # =========================
+        # 3. 待增加融合部分
+        # =========================
+        final_targets = slice_targets
+
+        # 后续可以改成：
+        # final_targets = run_qb_fusion(all_current_targets)
+        # final_targets = run_history_pool_fusion(
+        #     current_targets=final_targets,
+        #     task_id=task_id,
+        #     region={}
+        # )
+
+        end_time = time.time()
+        time_cost = round(end_time - start_time, 2)
+        finish_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        if not slice_targets:
+            response_code = 500
+            response_msg = f"failed, no valid slice targets returned from {len(req.pointPath)} slices"
+        else:
+            response_code = 200
+            response_msg = f"success, processed {len(req.pointPath)} slices"
+
+        events.begin("out", 0)
+        events.log(
+            "INFO",
+            "结果输出",
+            "开始整理识别结果并保存报告",
+        )
+
+        final_response = {
+            "code": response_code,
+            "msg": response_msg,
+            "task_id": task_id,
+            "detection_time": finish_time,
+            "time_cost_seconds": time_cost,
+            "baseMapCorners": base_map_corners,
+            "data": localize_target_names(final_targets),
+        }
+        final_response["data"] = convert_slice_paths(
+            final_response["data"]
+        )
+
+        events.complete("out", 0)
+        events.begin("out", 1)
+        output_dir = Path("outputs")
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        report_path = output_dir / f"report_slice_{task_id}.json"
+
+        with open(report_path, "w", encoding="utf-8") as f:
+            json.dump(final_response, f, ensure_ascii=False, indent=2)
+        print(f"✅ 联合识别报告已保存至: {report_path}")
+
+        events.complete("out", 1)
+        events.finish("out")
+        events.log(
+            "SUCCESS" if response_code == 200 else "WARNING",
+            "切片任务",
+            (
+                f"本轮处理结束，提交切片 {len(req.pointPath)} 张，"
+                f"结果目标 {len(final_response['data'])} 个，"
+                f"返回代码 {response_code}"
+            ),
+        )
+        events.close_unfinished(failed=False)
+        return final_response
+    except asyncio.CancelledError:
+        events.log(
+            "WARNING",
+            "切片任务",
+            "调度协程被取消，底层算法是否停止需单独确认",
+        )
+        events.close_unfinished(failed=False)
+        raise
+
+    except Exception as exc:
+        detail = (
+            exc.detail
+            if isinstance(exc, HTTPException)
+            else str(exc)
+        )
+
+        events.log(
+            "ERROR",
+            "切片任务",
+            f"执行失败：{detail}",
+        )
+        events.close_unfinished(failed=True)
+        raise
+
+    finally:
+        try:
+            events.ended()
+        finally:
+            active_task_ids.discard(task_id)
+
+class LLMUnderstandRequest(BaseModel):
+    instruction: str
+    task_context: Dict[str, Any] = {}
+
+@app.get("/api/v1/llm/health")
+async def llm_health():
+
+    client = OllamaClient()
+
+    try:
+        result = await client.health_check()
+
+        models = [
+            model.get("name")
+            for model in result.get("models", [])
+        ]
+
+        return {
+            "code": 200,
+            "msg": "vLLM connected",
+            "models": models,
+        }
+
+    except Exception as exc:
+        return {
+            "code": 500,
+            "msg": str(exc),
+        }
+@app.post("/api/v1/llm/understand")
+async def llm_understand(req: LLMUnderstandRequest):
+
+    agent = LLMUnderstandingAgent()
+
+    try:
+        requirement = await agent.run(
+            user_instruction=req.instruction,
+            task_context=req.task_context,
+        )
+
+        # Pydantic v2
+        if hasattr(requirement, "model_dump"):
+            data = requirement.model_dump()
+
+        # Pydantic v1
+        else:
+            data = requirement.dict()
+
+        return {
+            "code": 200,
+            "msg": "success",
+            "data": data,
+        }
+
+    except Exception as exc:
+        return {
+            "code": 500,
+            "msg": str(exc),
+            "data": None,
+        }
+
+
+async def execute_chat_image(
+    req,
+    image_id,
+    image_url,
+    requirement,
+    emit,
+):
+    pipeline_request = PipelineRequest(
+        task_id=f"CHAT_IMG_{uuid.uuid4().hex}",
+        instruction=req.instruction,
+        tiff_path=str(image_url),
+        requirement_xml_path="",
+        execution_policy=req.execution_policy,
+        need_spatial_fusion=req.need_spatial_fusion,
+        imageID=image_id,
+        userID=req.userID,
+    )
+
+    return await execute_pipeline(
+        pipeline_request,
+        event_sink=emit,
+        parsed_requirement=requirement,
+    )
+
+async def execute_chat_change(req, requirement, emit):
+    return await execute_change(
+        req=req,
+        spec=requirement,
+        emit=emit,
+        download=download_http_file,
+        path_to_url=local_path_to_proxy,
+        localize_names=localize_target_names,
+    )
+
+
+chat_service = ChatService(
+    execute_chat_image,
+    execute_change=execute_chat_change,
+)
+
+
+app.include_router(chat_service.router)
+
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=9000)
+

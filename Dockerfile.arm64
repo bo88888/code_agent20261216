@@ -15,7 +15,6 @@ COPY . /workspace
 COPY services/algorithm_service/ /app/
 COPY deploy/start-services.sh /opt/code-agent/start-services.sh
 
-# 构建时检查正常的Python及代码语法。
 RUN /opt/code-agent-venv/bin/python -c \
       "import ctypes; print(ctypes.__file__)" \
     && /opt/code-agent-venv/bin/python -m py_compile \

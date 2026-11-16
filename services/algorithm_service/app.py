@@ -325,13 +325,13 @@ def run_local_preprocess_model(tool_name: str, tiff_path: str, params: dict, inp
             if payload_type == "sar":
                 GEOMETRIC_BASE_MAP_MAP = {
                     "ship": "/app/data/sample_packet/zuoying_ref.tif",
-                    "plane": "/app/data/sample_packet/OPT_ref.tif",     
+                    "plane": "/app/data/sample_packet/hualian_plane_ref.tif",     
                     "vehicle": "/app/data/sample_packet/20220109-sarcar_wgs84_ref.tif"   
                 }
             elif payload_type == "optical":
                 GEOMETRIC_BASE_MAP_MAP = {
                     "ship": "/app/data/sample_packet/zuoying_ref.tif",
-                    "plane": "/app/data/sample_packet/OPT_ref.tif",
+                    "plane": "/app/data/sample_packet/hualian_plane_ref.tif",
                     "vehicle": "/app/data/sample_packet/vehicle_ref.tif"
                 }
 

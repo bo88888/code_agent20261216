@@ -359,7 +359,7 @@ class PipelineEvents:
         key = {"pre": "preprocess", "feat": "geometry"}.get(node_id)
         decision = context.metadata.get("stage_decisions", {}).get(key, {})
         return decision.get("reason", "当前载荷、目标类别或任务模式未选择该操作")
-
+    
     def refresh(self, context):
         # 动态重规划添加的子任务也必须进入分组；fallback 保持原步骤归属。
         for task in context.subtasks:

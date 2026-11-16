@@ -1,0 +1,22 @@
+# Git 和编辑器配置
+.git/
+.vscode/
+.idea/
+
+# 本地环境配置，避免被 COPY . 打入镜像
+.env
+.env.*
+
+# 本地虚拟环境和 Python 缓存
+.venv/
+venv/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# 这些目录在当前 Compose 中从宿主机挂载，无需打入镜像
+data/
+logs/
+outputs/

@@ -15,6 +15,8 @@ from Optical_detection.infer_OPT_SLD import run_optical_detection
 from Slice_detection.resnet_infer import run_slice_batch_inference
 from SAR_detection.infer_SAR import run_sar_detection
 from resource_monitor import collect_resources
+from time import perf_counter
+
 
 app = FastAPI()
 
@@ -499,6 +501,33 @@ def build_mcp_response(subtask_id: str, tool_name: str, algo_response: dict) -> 
     }
     return response
 
+def _run_timed_stage(stage, payload, fn, *args):
+    label = (
+        f"stage={stage} task_id={payload.get('task_id', '-')} "
+        f"subtask_id={payload.get('subtask_id', '-')} "
+        f"tool={payload.get('tool_name', '-')}"
+    )
+    print(f"[STAGE_START] {label}", flush=True)
+
+    result = None
+    start = perf_counter()
+    try:
+        result = fn(*args)
+        return result
+    finally:
+        seconds = perf_counter() - start
+        code = result.get("code", 500) if result is not None else 500
+        data = (result.get("data") or {}) if result is not None else {}
+        detail = (
+            f"quality_accepted={data.get('quality_accepted')}"
+            if stage == "geometry"
+            else f"input_source={data.get('detection_input_source', '-')}"
+        )
+        print(
+            f"[STAGE_TIME] {label} seconds={seconds:.3f} code={code} {detail}",
+            flush=True,
+        )
+
 # ==========================================
 # 5. 统一路由入口
 # ==========================================
@@ -513,7 +542,17 @@ def infer(payload: Dict[str, Any]):
     if tool_name in {"sar_denoise_service", "optical_enhance_service", "geo_correction_service"}:
         tiff_path = params.get("tiff_path") or input_data.get("tiff_path", "")
         print(f"[调试] infer 收到预处理请求: {tool_name}, tiff_path: {tiff_path}")
-        algo_response = run_local_preprocess_model(tool_name, tiff_path, params, input_data)
+        if tool_name == "geo_correction_service":
+            algo_response = _run_timed_stage(
+                "geometry", payload, run_local_preprocess_model,
+                tool_name, tiff_path, params, input_data,
+            )
+        else:
+            algo_response = run_local_preprocess_model(
+                tool_name, tiff_path, params, input_data,
+            )
+
+        # algo_response = run_local_preprocess_model(tool_name, tiff_path, params, input_data)
 
 
     # --- 2. 目标检测模块 ---
@@ -522,7 +561,11 @@ def infer(payload: Dict[str, Any]):
         "optical_plane_service", "optical_ship_service", "optical_vehicle_service"
     }:
         target_name = tool_name.split("_")[1]
-        algo_response = call_specific_algorithm_docker(tool_name, target_name, params, input_data)
+        algo_response = _run_timed_stage(
+            "detection", payload, call_specific_algorithm_docker,
+            tool_name, target_name, params, input_data,
+        )
+        # algo_response = call_specific_algorithm_docker(tool_name, target_name, params, input_data)
         
     # --- 3. 电子侦察模块 ---
     elif tool_name == "elint_detection_service":

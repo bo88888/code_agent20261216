@@ -16,7 +16,7 @@ def number_or_none(value):
 
 def read_gpu_metrics():
     command = [
-        "os.getenv("GPU_SMI_COMMAND", "/host-corex/bin/ixsmi"),
+        os.getenv("GPU_SMI_COMMAND", "/host-corex/bin/ixsmi"),
         (
             "--query-gpu="
             "index,uuid,name,utilization.gpu,"

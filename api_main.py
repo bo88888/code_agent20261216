@@ -6,6 +6,7 @@ import re
 import asyncio
 import requests
 import logging
+import math
 
 from osgeo import gdal, osr
 from urllib.parse import urlparse, unquote, quote
@@ -34,7 +35,7 @@ from services.algorithm_service.resource_monitor import collect_resources
 from core.chat_api import ChatService
 from core.change_pipeline import execute_change
 from core.target_filter import filter_targets
-
+from services.postprocess_service.processor import run_false_alarm_filter
 
 
 os.environ.pop("PROJ_LIB", None)
@@ -382,6 +383,85 @@ def get_base_map_corners(tiff_path: str) -> list:
 
     return [result]
 
+def build_geo_corrected_images(context) -> list:
+    """
+    从本次调度结果中提取几何精矫正影像。
+
+    返回：
+      - 校正图 HTTP 地址
+      - 校正图四角经纬度
+      - 清晰度门控结果
+
+    未执行或执行失败时返回空列表。
+    """
+    images = []
+    seen_paths = set()
+
+    for subtask_id, result in context.tool_results.items():
+        if result.tool_name != "geo_correction_service":
+            continue
+
+        if not result.success:
+            continue
+
+        output = result.output or {}
+
+        # 通常在 all_corrected_results 中；兼容只有单个路径的结果。
+        candidates = output.get("all_corrected_results") or [output]
+
+        for item in candidates:
+            path = item.get("geo_corrected_path")
+            if not path or path in seen_paths:
+                continue
+
+            seen_paths.add(path)
+
+            entry = {
+                "subtaskId": subtask_id,
+                "payloadType": item.get("payload_type"),
+                "imageUrl": None,
+                "corners": [],
+                "qualityAccepted": item.get(
+                    "quality_accepted",
+                    output.get("quality_accepted"),
+                ),
+            }
+            try:
+                # 校正后的 TIFF 转成同目录的 PNG。
+                png_path = str(Path(path).with_suffix(".png"))
+                png = gdal.Translate(png_path, path, format="PNG")
+
+                if png is None:
+                    raise RuntimeError(f"TIFF 转 PNG 失败：{path}")
+
+                png.FlushCache()
+                png = None
+
+                # 返回 PNG 的 HTTP 地址。
+                entry["imageUrl"] = local_path_to_proxy(png_path)
+
+            except Exception as exc:
+                entry["urlError"] = str(exc)
+                print(
+                    f"[几何结果] PNG 生成或 URL 转换失败: {path}: {exc}",
+                    flush=True,
+                )
+
+            try:
+                # 读取校正后 TIFF 自己的地理信息，而不是沿用原图角点。
+                entry["corners"] = get_base_map_corners(path)
+            except Exception as exc:
+                entry["cornersError"] = str(exc)
+                print(
+                    f"[几何结果] 校正图角点提取失败: {path}: {exc}",
+                    flush=True,
+                )
+
+            images.append(entry)
+
+    return images
+
+
 
 TARGET_NAME_ZH_MAP = {
     # 舰船
@@ -450,7 +530,27 @@ class PipelineRequest(BaseModel):
     task_id: str = ""
     instruction: str = ""
     tiff_path: str
-    requirement_xml_path: str
+    input_format: str = "tiff"
+    requirement_xml_path: str = ""
+    # 载荷类型：# 0 = 光学 OPTICAL# 1 = SAR
+    dataType: int | None = None
+    # 目标类型：0 = 舰船 ship；1 = 飞机 plane； 3 = 车辆 vehicle
+    mode: int | None = None
+    # 以下四角用于 PNG 转 GeoTIFF。
+    # Lng 是经度，Lat 是纬度，单位为度。
+    leftTopLng: float | None = None
+    leftTopLat: float | None = None
+    rightTopLng: float | None = None
+    rightTopLat: float | None = None
+    rightBotLng: float | None = None
+    rightBotLat: float | None = None
+    leftBotLng: float | None = None
+    leftBotLat: float | None = None
+
+    # 当前测试按 WGS84 的影像外边界坐标处理。
+    crs: str = "EPSG:4326"
+    cornerConvention: str = "image_outer_boundary"
+
     execution_policy: Dict[str, str] = Field(default_factory=dict)
     need_spatial_fusion: bool = True
     imageID: int = 1
@@ -467,13 +567,124 @@ async def task_websocket(
 
     await hub.serve(task_id, websocket)
 
+# PNG转成tiff
+def convert_request_png_to_geotiff(png_path: str, req: PipelineRequest,) -> str:
+    """将 PNG 按请求中的四角坐标转换为北向 GeoTIFF。"""
+
+    if req.crs.upper() != "EPSG:4326":
+        raise ValueError("当前只支持 EPSG:4326 坐标系")
+
+    if req.cornerConvention != "image_outer_boundary":
+        raise ValueError("四角坐标必须表示影像外边界")
+    # 顺序：左上、右上、右下、左下；每项为（经度，纬度）。
+    corners = [
+        (req.leftTopLng, req.leftTopLat),
+        (req.rightTopLng, req.rightTopLat),
+        (req.rightBotLng, req.rightBotLat),
+        (req.leftBotLng, req.leftBotLat),
+    ]
+
+    if any(
+        lon is None or lat is None
+        for lon, lat in corners
+    ):
+        raise ValueError("PNG 请求必须提供完整的四角经纬度")
+
+    if any(
+        not math.isfinite(lon)
+        or not math.isfinite(lat)
+        or not -180 <= lon <= 180
+        or not -90 <= lat <= 90
+        for lon, lat in corners
+    ):
+        raise ValueError("四角经纬度无效，请检查数值和经纬度顺序")
+
+    (left, top), (right, top_right), \
+        (right_bottom, bottom), (left_bottom, bottom_left) = corners
+
+    # 当前只支持北向矩形，允许少量坐标舍入误差。
+    tolerance = 1e-7
+    if not (
+        left < right
+        and bottom < top
+        and abs(top - top_right) <= tolerance
+        and abs(bottom - bottom_left) <= tolerance
+        and abs(left - left_bottom) <= tolerance
+        and abs(right - right_bottom) <= tolerance
+    ):
+        raise ValueError("四角不是有效的北向矩形，请检查坐标和角点顺序")
+
+    source_path = Path(png_path)
+    output_path = source_path.with_name(
+        f"{source_path.stem}_georeferenced.tif"
+    )
+
+    source = gdal.Open(str(source_path), gdal.GA_ReadOnly)
+    if source is None or source.GetDriver().ShortName != "PNG":
+        raise ValueError(f"无法读取有效的 PNG 图片：{source_path}")
+
+    try:
+        result = gdal.Translate(
+            str(output_path),
+            source,
+            format="GTiff",
+            outputBounds=[left, top, right, bottom],
+            outputSRS="EPSG:4326",
+            creationOptions=[
+                "TILED=YES",
+                "COMPRESS=LZW",
+                "BIGTIFF=IF_SAFER",
+            ],
+        )
+
+        if result is None:
+            raise RuntimeError("PNG 转 GeoTIFF 失败")
+
+        result.FlushCache()
+        result = None
+
+    finally:
+        source = None
+
+    print(
+        f"[PNG转TIFF完成] {source_path} -> {output_path}",
+        flush=True,
+    )
+
+    return str(output_path)
+
 
 # 接口一：原来的全域底图识别接口 
-
 @app.post("/api/v1/task/submit")
 async def submit_task(req: PipelineRequest):
-    return await execute_pipeline(req)
+    input_format = req.input_format.strip().lower()
 
+    if input_format == "tiff":
+        if not req.requirement_xml_path.strip():
+            raise HTTPException(400, "TIFF 请求需要提供 requirement_xml_path")
+        return await execute_pipeline(req)
+
+    if input_format != "png":
+        raise HTTPException(400, "input_format 只支持 tiff 或 png")
+
+    payload = {0: "OPTICAL", 1: "SAR"}.get(req.dataType)
+    target = {0: "ship", 1: "plane", 3: "vehicle"}.get(req.mode)
+
+    if payload is None:
+        raise HTTPException(400, "dataType 无效：0=光学，1=SAR")
+
+    if target is None:
+        raise HTTPException(400, "mode 无效：0=舰船，1=飞机，3=车辆")
+
+    return await execute_pipeline(
+        req,
+        parsed_requirement={
+            "payload_types": [payload],
+            "target_classes": [target],
+            "constraints": {"need_geo_correction": True},
+        },
+        png_input=True,
+    )
 
 async def execute_pipeline(
     req: PipelineRequest,
@@ -481,6 +692,8 @@ async def execute_pipeline(
     # local_requirement_xml=None,
     # parse_instruction=True,
     parsed_requirement=None,
+    png_input=False,
+
 ):
     start_time = time.time()
     task_id = req.task_id.strip() if req.task_id else f"TASK_{uuid.uuid4().hex[:6]}"
@@ -523,16 +736,50 @@ async def execute_pipeline(
         # 1. 下载HTTP输入文件，获得容器内部路径
                 # 1. 对话入口只下载影像；旧接口下载影像和XML。
         try:
-            if parsed_requirement is not None:
+            if png_input:
+                # 1. 下载后端提供的 PNG。
+                local_png_path = await asyncio.to_thread(
+                    download_http_file,
+                    req.tiff_path,
+                    task_id,
+                    "png",
+                )
+
+                events.log(
+                    "INFO",
+                    "图像输入",
+                    "PNG 下载完成，开始写入地理坐标并转换为 TIFF",
+                )
+
+                # 2. 用请求中的四角坐标生成 GeoTIFF。
+                local_tiff_path = await asyncio.to_thread(
+                    convert_request_png_to_geotiff,
+                    local_png_path,
+                    req,
+                )
+
+                # PNG 请求没有 XML。
+                local_xml_path = ""
+
+                events.log(
+                    "SUCCESS",
+                    "图像输入",
+                    f"PNG 转换 TIFF 完成：{local_tiff_path}",
+                )
+
+            elif parsed_requirement is not None:
+                # 保留原来的对话任务逻辑。
                 local_tiff_path = await asyncio.to_thread(
                     download_http_file,
                     req.tiff_path,
                     task_id,
                     "tiff",
                 )
+
                 local_xml_path = ""
 
             else:
+                # 保留原来的 TIFF + XML 下载逻辑。
                 local_tiff_path, local_xml_path = await asyncio.gather(
                     asyncio.to_thread(
                         download_http_file,
@@ -720,6 +967,11 @@ async def execute_pipeline(
         end_time = time.time()
         time_cost = round(end_time - start_time, 2)
         finish_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # 增加几何精矫正的图片和四角点坐标
+        geo_corrected_images = await asyncio.to_thread(
+            build_geo_corrected_images,
+            context,
+        )
 
         raw_report = build_frontend_report(context)
         clean_report = {
@@ -730,6 +982,7 @@ async def execute_pipeline(
             "time_cost_seconds": time_cost,    
             "data": localize_target_names(raw_report["data"]),
             "baseMapCorners": base_map_corners, 
+            "geoCorrectedImages": geo_corrected_images,
             "orchestration": build_orchestration_payload(context),
             # "execution_status":raw_report["execution_status"]
         }
@@ -790,7 +1043,8 @@ async def execute_pipeline(
         )
 
         log_analysis_enabled = (
-            LLM_ENABLED
+            not png_input
+            and LLM_ENABLED
             and os.getenv(
                 "LOG_ANALYSIS_ENABLED",
                 "true",
@@ -1142,40 +1396,40 @@ async def slice_infer(req: SliceRequest):
 
         all_current_targets = []
 
-        # # =========================
-        # # 3. 大区域底图识别流程
-        # # =========================
-        # if req.baseMapPath:
-        #     base_request = TaskRequest(
-        #         task_id=f"{task_id}_BASE",
-        #         tiff_path=str(local_base_map_path),
-        #         requirement_xml_path=str(local_xml_path),
-        #         payload_types=[payload_type],
-        #         target_classes=[target_class],
-        #         output_requirements={
-        #             "format": "json",
-        #             "need_confidence": True,
-        #             "need_suggestion": True
-        #         },
-        #     )
+        # =========================
+        # 3. 大区域底图识别流程
+        # =========================
+        if req.baseMapPath:
+            base_request = TaskRequest(
+                task_id=f"{task_id}_BASE",
+                tiff_path=str(local_base_map_path),
+                requirement_xml_path=str(local_xml_path),
+                payload_types=[payload_type],
+                target_classes=[target_class],
+                output_requirements={
+                    "format": "json",
+                    "need_confidence": True,
+                    "need_suggestion": True
+                },
+            )
 
-        #     base_context = ExecutionContext(request=base_request)
+            base_context = ExecutionContext(request=base_request)
 
-        #     base_context = OrchestratorAgent(registry).prepare(
-        #         base_context,
-        #         overrides={
-        #             "detection_mode": "base_map",
-        #             "payload_types": [payload_type],
-        #             "target_classes": [target_class],
-        #             "constraints": {"need_geo_correction": True}
-        #         }
-        #     )
+            base_context = OrchestratorAgent(registry).prepare(
+                base_context,
+                overrides={
+                    "detection_mode": "base_map",
+                    "payload_types": [payload_type],
+                    "target_classes": [target_class],
+                    "constraints": {"need_geo_correction": True}
+                }
+            )
 
-        #     base_context = await scheduler.run_async(base_context)
-        #     base_context = PostprocessAgent().run(base_context)
+            base_context = await scheduler.run_async(base_context)
+            base_context = PostprocessAgent().run(base_context)
 
-        #     base_targets = base_context.metadata.get("fused_targets", [])
-        #     all_current_targets.extend(base_targets)
+            base_targets = base_context.metadata.get("fused_targets", [])
+            all_current_targets.extend(base_targets)
 
         # 4. 切片识别流程
         slice_request = TaskRequest(

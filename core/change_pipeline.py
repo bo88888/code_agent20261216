@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 import httpx
-
+from time import perf_counter
 from clients.ollama_client import OllamaClient
 from config import HTTP_TIMEOUT, TOOL_SERVICE_MAP
 from core.change_geometry import crop_common_area, normalize_targets
@@ -28,6 +28,18 @@ async def execute_change(
             "module": module,
             "msg": msg,
         })
+    pipeline_started = perf_counter()
+    timings = {}
+
+    async def timed(name, func, *args, **kwargs):
+        """记录实际等待时间，同时保留原函数返回值。"""
+        started = perf_counter()
+        try:
+            return await func(*args, **kwargs)
+        finally:
+            seconds = round(perf_counter() - started, 3)
+            timings[name] = seconds
+            log("耗时统计", f"{name} 耗时 {seconds:.3f} 秒")
 
     async with httpx.AsyncClient(
         timeout=HTTP_TIMEOUT,

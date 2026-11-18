@@ -84,8 +84,6 @@ docker run -d \
  docker run -d --name qwen3-32b-vllm --device=/dev/iluvatar0 --device=/dev/iluvatar1 --device=/dev/iluvatar2 --device=/dev/iluvatar3 --device=/dev/itrctl --device=/dev/itrlink -e IX_VISIBLE_DEVICES=0,1,2,3 --shm-size=8g -p 8001:8000 -v /usr/local/corex-5.0.0:/host-corex:ro -v /media/Qwen3-32B/Qwen3-32B:/models/Qwen3-32B:ro --entrypoint /bin/bash qwen3-14b-corex:arm64-migrate-v1 -c 'export LD_LIBRARY_PATH="/host-corex/lib64:/host-corex/lib:${LD_LIBRARY_PATH}"; exec vllm serve /models/Qwen3-32B --served-model-name Qwen3-32B --host 0.0.0.0 --port 8000 --tensor-parallel-size 4 --dtype bfloat16 --max-model-len 4096 --gpu-memory-utilization 0.85 --enable-auto-tool-choice --tool-call-parser hermes'
 
 
-
-
 这里的 8001:8000 表示：宿主机使用 8001，容器内部使用 8000。
 
 查看启动日志：（等一会儿启动时间有点长）
@@ -93,6 +91,8 @@ docker logs -f --tail 100 qwen3-32b-vllm
 
 等待加载完成后按 Ctrl+C 退出日志，然后检查：
 curl --noproxy '*' http://127.0.0.1:8001/v1/models
+
+curl --noproxy '*' -m 300 localhost:8001/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"Qwen3-32B","messages":[{"role":"user","content":"你好"}],"max_tokens":512}'
 
 如果返回包含 Qwen3-32B 的 JSON，说明模型接口已经启动。
 

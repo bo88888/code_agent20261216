@@ -261,7 +261,6 @@ def insert_mysql_prior_targets(
     重点：
     source 字段不再写死为 mysql_prior，
     而是保存原始算法服务名：
-
     optical_ship_service
     sar_ship_service
     optical_plane_service

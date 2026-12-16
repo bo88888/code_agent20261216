@@ -7,7 +7,6 @@ from services.postprocess_service.mysql_target_db import (
     insert_mysql_prior_targets,
 )
 
-
 # =========================
 # 可调参数
 # =========================
@@ -124,7 +123,6 @@ def _valid_for_fusion(det: Dict[str, Any]) -> bool:
 def _build_mass(det: Dict[str, Any]) -> Dict[str, float]:
     """
     根据一条证据构建 DS mass 函数。
-
     m(A) = confidence × source_reliability
     m(THETA) = 1 - m(A)
     """
@@ -962,100 +960,3 @@ def build_final_report(
     }
 
 
-
-
-# cd /home/air/code_LLM/agent_LLM
-
-# docker exec -i agent_mysql sh -c \
-#   'exec mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"' \
-#   < Situation_fusion.sql
-
-
-# 4. 验证内网数据库
-# docker exec agent_mysql mysql -uair -p123 agent -e "
-# SELECT
-#     COUNT(*) AS total_points,
-#     COUNT(DISTINCT target_id) AS total_targets
-# FROM target_situation_track;
-# "
-
-# 预期：
-
-# 50    5
-
-# 检查最新轨迹点：
-
-# docker exec agent_mysql mysql -uair -p123 agent -e "
-# SELECT
-#     t.target_id,
-#     t.target_type,
-#     t.lng,
-#     t.lat,
-#     t.target_time
-# FROM target_situation_track t
-# JOIN (
-#     SELECT target_id, MAX(target_time) AS latest_time
-#     FROM target_situation_track
-#     GROUP BY target_id
-# ) latest
-# ON t.target_id = latest.target_id
-# AND t.target_time = latest.latest_time
-# ORDER BY t.target_id;
-# "
-# 四、内网机配置并重启
-
-# 内网机的 MySQL 是同一 Compose 中的容器，因此 docker-compose.yml 应设置：
-
-# MYSQL_HOST: "mysql"
-# MYSQL_PORT: "3306"
-# MYSQL_USER: "air"
-# MYSQL_PASSWORD: "123"
-# MYSQL_DATABASE: "agent"
-
-# SITUATION_MATCH_RADIUS_KM: "0.1"
-# SITUATION_MAX_AGE_SECONDS: "2592000"
-# SITUATION_DEFAULT_CONFIDENCE: "0.90"
-
-# 重新创建应用容器：
-
-# cd /home/air/code_LLM/agent_LLM
-
-# docker-compose up -d --force-recreate app
-
-# 检查配置是否生效：
-
-# docker exec multi_payload_app env \
-#   | grep -E '^MYSQL_|^SITUATION_'
-
-# 检查服务端口：
-
-# docker port multi_payload_app 9000/tcp
-
-# 内网配置通常显示：
-
-# 0.0.0.0:9011
-
-
-# 五、运行任务验证自动关联
-
-# 使用内网机映射端口，例如 9011：
-
-# curl -X POST "http://127.0.0.1:9011/api/v1/task/submit" \
-#   -H "Content-Type: application/json" \
-#   -d '{
-#     "task_id": "TEST_SITUATION_001",
-#     "tiff_path": "http://host.docker.internal:8889/data/sample_packet/taiwansuao_harbor_OPT.tif",
-#     "requirement_xml_path": "http://host.docker.internal:8889/data/requirement.xml"
-#   }'
-
-# 查看日志：
-
-# docker logs --tail 200 -f multi_payload_app
-
-# 正常关联时应出现：
-
-# [Situation Match]
-
-# 最终结果中应包含：
-
-# "fusionSource": "optical_ship_service,mysql_prior,mysql_situation"

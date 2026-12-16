@@ -18,6 +18,7 @@ from clients.ollama_client import OllamaClient
 from core.ws_events import hub, NODE_NAMES
 from core.target_filter import CLASS_NAMES, normalize_filters
 from config import LLM_ENABLED
+from urllib.parse import urlsplit
 
 
 
@@ -32,6 +33,65 @@ class ChangeOptions(BaseModel):
     ambiguity_margin: float = Field(default=0.08, ge=0, le=1)
 
 
+class ImageMetadata(BaseModel):
+    input_format: Literal["png", "tiff"] = "tiff"
+    crs: str = "EPSG:4326"
+    cornerConvention: str = "image_outer_boundary"
+
+    leftTopLng: Optional[float] = None
+    leftTopLat: Optional[float] = None
+    rightTopLng: Optional[float] = None
+    rightTopLat: Optional[float] = None
+    rightBotLng: Optional[float] = None
+    rightBotLat: Optional[float] = None
+    leftBotLng: Optional[float] = None
+    leftBotLat: Optional[float] = None
+
+    @root_validator(skip_on_failure=True)
+    def validate_png_corners(cls, values):
+        if values.get("input_format") != "png":
+            return values
+
+        if values.get("crs", "").upper() != "EPSG:4326":
+            raise ValueError("PNG仅支持EPSG:4326")
+
+        if values.get("cornerConvention") != "image_outer_boundary":
+            raise ValueError("PNG四角必须表示影像外边界")
+
+        names = (
+            "leftTopLng", "leftTopLat",
+            "rightTopLng", "rightTopLat",
+            "rightBotLng", "rightBotLat",
+            "leftBotLng", "leftBotLat",
+        )
+
+        corners = [values.get(name) for name in names]
+
+        if any(value is None or not math.isfinite(value) for value in corners):
+            raise ValueError("PNG需要提供完整有效的四角经纬度")
+
+        if any(not -180 <= corners[i] <= 180 for i in (0, 2, 4, 6)) or any(
+            not -90 <= corners[i] <= 90 for i in (1, 3, 5, 7)
+        ):
+            raise ValueError("PNG四角经纬度超出有效范围")
+
+        left, top, right, top2, right2, bottom, left2, bottom2 = corners
+        tolerance = 1e-7
+
+        if not (
+            left < right
+            and bottom < top
+            and abs(top - top2) <= tolerance
+            and abs(bottom - bottom2) <= tolerance
+            and abs(left - left2) <= tolerance
+            and abs(right - right2) <= tolerance
+        ):
+            raise ValueError("PNG四角必须是有效的北向矩形影像外边界")
+
+        return values
+
+
+
 class ChatRequest(BaseModel):
     session_id: str
     message_id: str
@@ -39,6 +99,21 @@ class ChatRequest(BaseModel):
     userID: int
     imageID: List[int] = Field(default_factory=list)
     image_url: List[AnyHttpUrl] = Field(default_factory=list)
+    image_metadata: List[ImageMetadata] = Field(default_factory=list)
+    input_format: str = "tiff"
+
+    leftTopLng: Optional[float] = None
+    leftTopLat: Optional[float] = None
+    rightTopLng: Optional[float] = None
+    rightTopLat: Optional[float] = None
+    rightBotLng: Optional[float] = None
+    rightBotLat: Optional[float] = None
+    leftBotLng: Optional[float] = None
+    leftBotLat: Optional[float] = None
+
+    crs: str = "EPSG:4326"
+    cornerConvention: str = "image_outer_boundary"
+
     parent_task_id: Optional[str] = None
 
     instruction: str
@@ -46,6 +121,7 @@ class ChatRequest(BaseModel):
     execution_policy: Dict[str, str] = Field(default_factory=dict)
     need_spatial_fusion: bool = True
     change_options: ChangeOptions = Field(default_factory=ChangeOptions)
+
 
 
     # 按双方约定保留此拼写，只透传其值。
@@ -75,11 +151,27 @@ class ChatRequest(BaseModel):
             raise ValueError(
                 "imageID、image_url必须等长，最多两张；续轮可同时省略"
             )
-
         if len(ids) != len(set(ids)):
             raise ValueError("imageID不能重复")
 
+        metadata = values.get("image_metadata") or []
+
+        if metadata and len(metadata) != len(urls):
+            raise ValueError(
+                "image_metadata必须与imageID、image_url数量和顺序一致"
+            )
+
+        if len(urls) > 1 and not metadata and (
+            values.get("input_format", "tiff").lower() == "png"
+            or any(
+                urlsplit(str(url)).path.lower().endswith(".png")
+                for url in urls
+            )
+        ):
+            raise ValueError("多图包含PNG时，必须为每张图提供对应的image_metadata")
+
         return values
+
     
 # | 用户指令 | 模型输出 |
 # |---|---|
@@ -673,6 +765,23 @@ class EventStore:
             "parent_task_id": req.parent_task_id,
             "imageID": req.imageID,
             "image_url": [str(url) for url in req.image_url],
+            "image_metadata": [
+                item.model_dump() if hasattr(item, "model_dump") else item.dict()
+                for item in req.image_metadata
+            ],
+            "input_format": req.input_format,
+            **{
+                key: getattr(req, key)
+                for key in (
+                    "leftTopLng", "leftTopLat",
+                    "rightTopLng", "rightTopLat",
+                    "rightBotLng", "rightBotLat",
+                    "leftBotLng", "leftBotLat",
+                    "crs", "cornerConvention",
+                )
+            },
+
+
             "execution_policy": req.execution_policy,
             "need_spatial_fusion": req.need_spatial_fusion,
             "requirement": requirement,
@@ -1056,6 +1165,23 @@ class ChatService:
 
             req.imageID = previous["imageID"]
             req.image_url = previous["image_url"]
+
+            if "image_metadata" not in fields:
+                req.image_metadata = [
+                    ImageMetadata(**item)
+                    for item in previous.get("image_metadata", [])
+                ]
+
+            for key in (
+                "input_format",
+                "leftTopLng", "leftTopLat",
+                "rightTopLng", "rightTopLat",
+                "rightBotLng", "rightBotLat",
+                "leftBotLng", "leftBotLat",
+                "crs", "cornerConvention",
+            ):
+                if key not in fields and key in previous:
+                    setattr(req, key, previous[key])
 
         if previous:
             req.parent_task_id = previous["task_id"]

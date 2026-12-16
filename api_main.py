@@ -7,6 +7,7 @@ import asyncio
 import requests
 import logging
 import math
+import xml.etree.ElementTree as ET
 
 from osgeo import gdal, osr
 from urllib.parse import urlparse, unquote, quote
@@ -20,7 +21,6 @@ from agents.orchestrator_agent import OrchestratorAgent
 from agents.postprocess_agent import PostprocessAgent
 from agents.replan_agent import ReplanDecisionAgent
 from agents.report_agent import ReportAgent
-from config import HTTP_TIMEOUT, TOOL_SERVICE_MAP
 from mcp.registry import ToolRegistry
 from agents.invoker_agent import InvokerAgent
 from scheduler.scheduler_center import IntelligentScheduler
@@ -36,6 +36,7 @@ from core.chat_api import ChatService
 from core.change_pipeline import execute_change
 from core.target_filter import filter_targets
 from services.postprocess_service.processor import run_false_alarm_filter
+from services.tiff_to_png_api import create_tiff_to_png_router
 
 
 os.environ.pop("PROJ_LIB", None)
@@ -1238,12 +1239,29 @@ class SlicePathItem(BaseModel):
     path: str
 
 class SliceRequest(BaseModel):
-    payloadType: str
-    targetClass: str
+    # dataType：0=光学，1=SAR
+    # mode：0=舰船，1=飞机，3=车辆
+    dataType: int | None = None
+    mode: int | None = None
+
+    payloadType: str = ""
+    targetClass: str = ""
     pointPath: List[SlicePathItem]
     tiff_path: str = ""
     baseMapPath: str = ""
-    requirement_xml_path: str
+    input_format: str = "png"
+    # PNG 底图的四角经纬度，表示影像外边界    
+    leftTopLng: float | None = None    
+    leftTopLat: float | None = None
+    rightTopLng: float | None = None    
+    rightTopLat: float | None = None
+    rightBotLng: float | None = None    
+    rightBotLat: float | None = None
+    leftBotLng: float | None = None    
+    leftBotLat: float | None = None
+    crs: str = "EPSG:4326"
+    cornerConvention: str = "image_outer_boundary"
+    requirement_xml_path: str = ""
     task_id: str = ""
     imageID: int = 1
     userID: int = 1
@@ -1254,9 +1272,13 @@ class SliceRequest(BaseModel):
 async def slice_infer(req: SliceRequest):
     start_time = time.time()
 
-    payload_type = req.payloadType.strip().upper()
-    target_class = req.targetClass.strip().lower()
-    task_id = (req.task_id.strip() or f"SLICE_FUSION_{uuid.uuid4().hex[:6]}")
+    payload_map = {0: "OPTICAL", 1: "SAR"}
+    target_map = {0: "ship", 1: "plane", 3: "vehicle"}
+    old_payload = req.payloadType.strip().upper()
+    old_target = req.targetClass.strip().lower()
+    payload_type = payload_map[req.dataType] if req.dataType is not None else old_payload
+    target_class = target_map[req.mode] if req.mode is not None else old_target
+    task_id = req.task_id.strip() or f"SLICE_FUSION_{uuid.uuid4().hex[:6]}"
     if not TASK_ID_PATTERN.fullmatch(task_id):
         raise HTTPException(
             status_code=422,
@@ -1293,31 +1315,95 @@ async def slice_infer(req: SliceRequest):
 
         # 1. 下载XML、底图和所有切片
         try:
-            local_xml_path = await asyncio.to_thread(
-                download_http_file,
-                req.requirement_xml_path,
-                task_id,
-                "requirement",
-            )
+            if req.requirement_xml_path.strip():
+                # 兼容以前的请求：如果传了 XML，仍然下载并使用。
+                local_xml_path = await asyncio.to_thread(
+                    download_http_file,
+                    req.requirement_xml_path,
+                    task_id,
+                    "requirement",
+                )
+            else:
+                # 没有传 XML 时，根据请求参数在容器内部生成需求文件。
+                if payload_type not in {"OPTICAL", "SAR"}:
+                    raise ValueError("payloadType 只支持 OPTICAL 或 SAR")
+
+                if target_class not in {"ship", "plane", "vehicle"}:
+                    raise ValueError("targetClass 只支持 ship、plane 或 vehicle")
+
+                task_dir = DATA_ROOT / "http_inputs" / task_id
+                task_dir.mkdir(parents=True, exist_ok=True)
+
+                xml_path = task_dir / "generated_requirement.xml"
+
+                root = ET.Element("requirement")
+
+                ET.SubElement(root, "task_type").text = "multi_payload_detection"
+
+                payload_types = ET.SubElement(root, "payload_types")
+                ET.SubElement(payload_types, "type").text = payload_type
+
+                target_classes = ET.SubElement(root, "target_classes")
+                ET.SubElement(target_classes, "class").text = target_class
+
+                ET.ElementTree(root).write(
+                    str(xml_path),
+                    encoding="utf-8",
+                    xml_declaration=True,
+                )
+
+                local_xml_path = str(xml_path)
+
+                print(
+                    f"[切片输入] 未提供 XML，已根据请求参数生成：{local_xml_path}",
+                    flush=True,
+                )
+            # local_xml_path = await asyncio.to_thread(
+            #     download_http_file,
+            #     req.requirement_xml_path,
+            #     task_id,
+            #     "requirement",
+            # )
             # 优先使用tiff_path，兼容旧字段baseMapPath
+            # 只做切片识别时，两个字段都可以不传。
             base_map_url = (
                 req.tiff_path.strip()
                 or req.baseMapPath.strip()
             )
 
-            if not base_map_url:
-                raise HTTPException(
-                    status_code=400,
-                    detail="缺少底图路径tiff_path",
+            # 默认没有底图。
+            local_base_map_path = ""
+
+            # 只有传入底图时，才下载和转换底图。
+            if base_map_url:
+                local_base_map_path = await asyncio.to_thread(
+                    download_http_file,
+                    base_map_url,
+                    task_id,
+                    "base_map",
                 )
 
-            # 下载底图到容器
-            local_base_map_path = await asyncio.to_thread(
-                download_http_file,
-                base_map_url,
-                task_id,
-                "base_map",
-            )
+                input_format = req.input_format.strip().lower()
+
+                if input_format == "png":
+                    # PNG 底图使用四角坐标转换为 GeoTIFF。
+                    local_base_map_path = await asyncio.to_thread(
+                        convert_request_png_to_geotiff,
+                        local_base_map_path,
+                        req,
+                    )
+
+                    events.log(
+                        "SUCCESS",
+                        "切片输入",
+                        f"PNG 底图已转换为 GeoTIFF：{local_base_map_path}",
+                    )
+
+                elif input_format != "tiff":
+                    raise ValueError(
+                        "input_format 只支持 tiff 或 png"
+                    )
+
 
             local_slice_paths = await asyncio.gather(
                 *[
@@ -1343,31 +1429,42 @@ async def slice_infer(req: SliceRequest):
             "切片输入",
             f"文件下载完成，共下载 {len(local_slice_paths)} 张切片",
         )
-        events.complete("input", 1, reason=f"底图与 {len(local_slice_paths)} 张切片已加载")
-        # 2. 提取底图四角坐标
-        try:
-            base_map_corners = await asyncio.to_thread(
-                get_base_map_corners,
-                str(local_base_map_path),
-            )
+        events.complete(
+            "input",
+            1,
+            reason=(
+                f"已加载 {len(local_slice_paths)} 张切片"
+                # + ("和底图" if local_base_map_path else "，本次没有底图")
+            ),
+        )
+        # 2. 只有传入底图时才读取四角坐标。
+        # 单独切片识别没有底图，返回空列表。
+        base_map_corners = []
 
-            print(
-                f"[底图角点提取完成] "
-                f"path={local_base_map_path}, "
-                f"corners={base_map_corners}"
-            )
-            events.log(
-                "SUCCESS",
-                "切片输入",
-                "底图四角坐标提取完成",
-            )
+        if local_base_map_path:
+            try:
+                base_map_corners = await asyncio.to_thread(
+                    get_base_map_corners,
+                    str(local_base_map_path),
+                )
 
-        except Exception as exc:
-            raise HTTPException(
-                status_code=400,
-                detail=f"底图四角坐标提取失败：{exc}",
-            ) from exc
-        
+                print(
+                    f"[底图角点提取完成] "
+                    f"path={local_base_map_path}, "
+                    f"corners={base_map_corners}"
+                )
+
+                events.log(
+                    "SUCCESS",
+                    "切片输入",
+                    "底图四角坐标提取完成",
+                )
+
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"底图四角坐标提取失败：{exc}",
+                ) from exc
         
         # 3. 重新组织成本地切片路径
         slice_paths = [
@@ -1399,7 +1496,7 @@ async def slice_infer(req: SliceRequest):
         # =========================
         # 3. 大区域底图识别流程
         # =========================
-        if req.baseMapPath:
+        if local_base_map_path:
             base_request = TaskRequest(
                 task_id=f"{task_id}_BASE",
                 tiff_path=str(local_base_map_path),
@@ -1409,7 +1506,8 @@ async def slice_infer(req: SliceRequest):
                 output_requirements={
                     "format": "json",
                     "need_confidence": True,
-                    "need_suggestion": True
+                    "need_suggestion": True,
+                    "need_spatial_fusion": False
                 },
             )
 
@@ -1441,7 +1539,8 @@ async def slice_infer(req: SliceRequest):
             output_requirements={
                 "format": "json",
                 "need_confidence": True,
-                "need_suggestion": True
+                "need_suggestion": True,
+                "need_spatial_fusion": False
             },
         )
 
@@ -1662,8 +1761,6 @@ async def llm_understand(req: LLMUnderstandRequest):
             "msg": str(exc),
             "data": None,
         }
-
-
 async def execute_chat_image(
     req,
     image_id,
@@ -1671,10 +1768,37 @@ async def execute_chat_image(
     requirement,
     emit,
 ):
+    metadata = (
+        req.image_metadata[req.imageID.index(image_id)]
+        if req.image_metadata
+        else None
+    )
+
+    if metadata:
+        image_fields = (
+            metadata.model_dump()
+            if hasattr(metadata, "model_dump")
+            else metadata.dict()
+        )
+    else:
+        image_fields = {
+            key: getattr(req, key)
+            for key in (
+                "input_format",
+                "leftTopLng", "leftTopLat",
+                "rightTopLng", "rightTopLat",
+                "rightBotLng", "rightBotLat",
+                "leftBotLng", "leftBotLat",
+                "crs", "cornerConvention",
+            )
+        }
+
     pipeline_request = PipelineRequest(
         task_id=f"CHAT_IMG_{uuid.uuid4().hex}",
         instruction=req.instruction,
         tiff_path=str(image_url),
+        **image_fields,
+
         requirement_xml_path="",
         execution_policy=req.execution_policy,
         need_spatial_fusion=req.need_spatial_fusion,
@@ -1686,7 +1810,9 @@ async def execute_chat_image(
         pipeline_request,
         event_sink=emit,
         parsed_requirement=requirement,
+        png_input=pipeline_request.input_format.strip().lower() == "png",
     )
+
 
 async def execute_chat_change(req, requirement, emit):
     return await execute_change(
@@ -1694,16 +1820,19 @@ async def execute_chat_change(req, requirement, emit):
         spec=requirement,
         emit=emit,
         download=download_http_file,
+        convert_png=convert_request_png_to_geotiff,
         path_to_url=local_path_to_proxy,
         localize_names=localize_target_names,
     )
-
 
 chat_service = ChatService(
     execute_chat_image,
     execute_change=execute_chat_change,
 )
 
+app.include_router(
+    create_tiff_to_png_router(DATA_ROOT, download_http_file)
+)
 
 app.include_router(chat_service.router)
 

@@ -44,11 +44,11 @@ services:
       # 从容器访问宿主机已经运行的 vLLM。
       LLM_ENABLED: "true"
       LOG_ANALYSIS_ENABLED: "false"
-      VLLM_BASE_URL: "http://host.docker.internal:8000/v1"
-      VLLM_MODEL: "Qwen3-14B"
+      VLLM_BASE_URL: "http://host.docker.internal:8001/v1"
+      VLLM_MODEL: "Qwen3-32B"
       VLLM_API_KEY: ""
       VLLM_TIMEOUT: "300"
-      VLLM_MAX_TOKENS: "4096"
+      VLLM_MAX_TOKENS: "1024"
 
       PUBLIC_FILE_BASE_URL: "http://192.168.137.100:8889/data/sample_packet"
       INTERNAL_DATA_PREFIX: "/app/data/sample_packet"
@@ -75,3 +75,8 @@ services:
       - ./data:/app/data
       - ./logs:/workspace/logs
       - /usr/local/corex-5.0.0:/host-corex:ro
+      
+networks:
+  default:
+    name: llm-net
+    external: true

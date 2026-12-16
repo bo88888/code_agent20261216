@@ -16,6 +16,7 @@ async def execute_change(
     spec,
     emit,
     download,
+    convert_png,
     path_to_url,
     localize_names,
 ):
@@ -110,16 +111,35 @@ async def execute_change(
             if payload == "optical"
             else "sar_denoised_path"
         )
-
-        async def prepare(image_id, url, phase):
+        async def prepare(image_id, url, phase, index):
             log("图像输入", f"开始准备{phase}影像：{image_id}")
+
+            metadata = req.image_metadata[index] if req.image_metadata else None
+            image_format = metadata.input_format if metadata else "tiff"
 
             path = await asyncio.to_thread(
                 download,
                 str(url),
                 f"{req.task_id}_{phase}",
-                "tiff",
+                image_format,
             )
+
+            if image_format == "png":
+                log(
+                    "图像输入",
+                    f"{phase}影像为PNG，按该图四角坐标生成GeoTIFF",
+                )
+
+                path = await asyncio.to_thread(
+                    convert_png,
+                    path,
+                    metadata,
+                )
+
+                log(
+                    "图像输入",
+                    f"{phase}影像PNG转GeoTIFF完成：{path}",
+                )
 
             log("预处理", f"开始{phase}影像预处理")
             processed = await tool(preprocess, path, {})
@@ -143,9 +163,10 @@ async def execute_change(
 
             return geometry["geo_corrected_path"]
 
+
         before_path, after_path = await run_pair([
-            prepare(req.imageID[0], req.image_url[0], "before"),
-            prepare(req.imageID[1], req.image_url[1], "after"),
+            prepare(req.imageID[0], req.image_url[0], "before", 0),
+            prepare(req.imageID[1], req.image_url[1], "after", 1),
         ])
 
         log("共同区域", "开始生成统一网格和共同有效区域")

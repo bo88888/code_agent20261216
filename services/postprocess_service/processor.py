@@ -40,17 +40,36 @@ def calculate_distance(lon1: float, lat1: float, lon2: float, lat2: float) -> fl
 
 def run_false_alarm_filter(tool_results: Dict[str, Any], region: dict) -> List[dict]:
     """
-    虚警剔除。
-
-    当前阶段先不做复杂过滤，直接汇总所有算法检测结果。
+    虚警剔除：汇集检测结果并进行轻量几何属性校验。
     """
-    all_detections = []
+    from services.postprocess_service.geometry_filter import check_geometry
 
+    all_detections = []
     for result in tool_results.values():
         if result.success and "detections" in result.output:
-            all_detections.extend(result.output["detections"])
+            all_detections.extend(result.output["detections"] or [])
 
-    return all_detections
+    print(f"[虚警剔除] 开始几何校验，输入 {len(all_detections)} 个标注", flush=True)
+    filtered_detections = []
+    skipped = 0
+
+    for index, det in enumerate(all_detections, 1):
+        status, reason = check_geometry(det)
+        if status == "rejected":
+            print(f"[虚警剔除] 第 {index} 个标注剔除：{reason}", flush=True)
+            continue
+        if status == "skipped":
+            skipped += 1
+        filtered_detections.append(det)
+
+    print(
+        f"[虚警剔除] 几何校验完成：输入 {len(all_detections)} 个，"
+        f"剔除 {len(all_detections) - len(filtered_detections)} 个，"
+        f"无几何字段保留 {skipped} 个，输出 {len(filtered_detections)} 个。"
+        "沿用前序模型识别结果，未新增独立二次模型复核。",
+        flush=True,
+    )
+    return filtered_detections
 
 
 def _get_confidence(det: Dict[str, Any]) -> float:

@@ -1,4 +1,5 @@
 import math
+from services.postprocess_service.geometry_filter import validate_detection_geometry
 from typing import Any, Dict, List, Tuple
 
 from services.postprocess_service.mysql_target_db import (
@@ -38,19 +39,22 @@ def calculate_distance(lon1: float, lat1: float, lon2: float, lat2: float) -> fl
     return math.sqrt(dx * dx + dy * dy)
 
 
-def run_false_alarm_filter(tool_results: Dict[str, Any], region: dict) -> List[dict]:
+def run_false_alarm_filter(
+    tool_results: Dict[str, Any], region: dict, stats=None
+) -> List[dict]:
     """
-    虚警剔除。
-
-    当前阶段先不做复杂过滤，直接汇总所有算法检测结果。
+    汇集检测结果后进行轻量几何标注校验。
+    仅剔除有明确异常的标注；缺少几何属性的切片识别结果保留。
     """
     all_detections = []
-
     for result in tool_results.values():
         if result.success and "detections" in result.output:
-            all_detections.extend(result.output["detections"])
+            all_detections.extend(result.output["detections"] or [])
 
-    return all_detections
+    filtered, filter_stats = validate_detection_geometry(all_detections)
+    if stats is not None:
+        stats.update(filter_stats)
+    return filtered
 
 
 def _get_confidence(det: Dict[str, Any]) -> float:

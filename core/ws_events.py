@@ -436,7 +436,8 @@ class PipelineEvents:
             self.skip("post", j, message)
         else:
             self.complete("post", j, reason=message)
-        self.log("SUCCESS" if state == "success" else "INFO", "后处理", message)
+        module = "虚警剔除" if j == 0 else "后处理"
+        self.log("SUCCESS" if state == "success" else "INFO", module, message)
         self.finish("post")
 
     def on_trace(self, context, event: str, payload: dict):

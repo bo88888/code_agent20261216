@@ -609,7 +609,7 @@ D6: optical_vehicle_service
 
 当前包含：
 
-- `run_false_alarm_filter()`：从 `tool_results` 中提取所有 `detections`，当前默认直接放行。
+- `run_false_alarm_filter()`：汇集检测结果，校验检测框尺寸与归一化中心坐标，剔除明确异常的标注；缺少几何属性的切片结果保留。不新增独立深度学习复核，并记录输入、剔除、保留数量和异常原因。
 - `run_qb_fusion()`：QB 融合，当前默认直接返回过滤后的检测结果。
 - `build_final_report()`：生成最终报告结构。
 

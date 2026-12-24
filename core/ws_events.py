@@ -430,13 +430,17 @@ class PipelineEvents:
         return callback
 
     def _postprocess_event(self, j, state, message):
+        module = "虚警剔除" if j == 0 else "后处理"
+        if state == "log":
+            self.log("INFO", module, message)
+            return
         if state == "active":
             self.begin("post", j)
         elif state == "skipped":
             self.skip("post", j, message)
         else:
             self.complete("post", j, reason=message)
-        self.log("SUCCESS" if state == "success" else "INFO", "后处理", message)
+        self.log("SUCCESS" if state == "success" else "INFO", module, message)
         self.finish("post")
 
     def on_trace(self, context, event: str, payload: dict):

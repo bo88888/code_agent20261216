@@ -8,11 +8,14 @@ class PostprocessAgent:
             if progress is not None:
                 progress(j, state, message)
 
-        emit(0, "active", "开始虚警剔除阶段：汇集检测结果")
+        emit(0, "active", "开始虚警剔除阶段：检查检测标注的几何属性")
         region = context.parsed_requirement.get("target_region", {})
         # 1. 虚警剔除
-        filtered_dets = run_false_alarm_filter(context.tool_results, region)
-        emit(0, "success", f"虚警剔除阶段完成，当前汇集结果共 {len(filtered_dets)} 个目标")
+        filtered_dets = run_false_alarm_filter(
+            context.tool_results, region,
+            log_callback=lambda msg: emit(0, "log", msg),
+        )
+        emit(0, "success", f"虚警剔除阶段完成，保留 {len(filtered_dets)} 个目标")
         # 2. 融合
         need_spatial_fusion = bool(
             context.request.output_requirements.get("need_spatial_fusion", True)

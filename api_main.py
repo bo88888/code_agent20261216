@@ -953,7 +953,7 @@ async def execute_pipeline(
         context = await asyncio.to_thread(
             PostprocessAgent().run,
             context,
-            # progress=events.postprocess_callback(),
+            progress=events.postprocess_callback(),
         )
         events.log("SUCCESS", "后处理", "后处理完成")
         events.begin("out", 0)
@@ -1524,7 +1524,13 @@ async def slice_infer(req: SliceRequest):
             )
 
             base_context = await scheduler.run_async(base_context)
-            base_context = PostprocessAgent().run(base_context)
+            base_context = PostprocessAgent().run(
+                base_context,
+                progress=lambda j, state, message: (
+                    events.log("INFO", "虚警剔除", f"底图：{message}")
+                    if j == 0 and state == "log" else None
+                ),
+            )
 
             base_targets = base_context.metadata.get("fused_targets", [])
             all_current_targets.extend(base_targets)
@@ -1594,7 +1600,7 @@ async def slice_infer(req: SliceRequest):
         slice_context = await asyncio.to_thread(
             PostprocessAgent().run,
             slice_context,
-            # progress=events.postprocess_callback(),
+            progress=events.postprocess_callback(),
         )
         events.log(
             "SUCCESS",
